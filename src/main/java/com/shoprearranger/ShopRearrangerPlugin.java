@@ -22,6 +22,7 @@ import net.runelite.api.events.WidgetLoaded;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.widgets.JavaScriptCallback;
 import net.runelite.api.widgets.Widget;
+import net.runelite.api.widgets.WidgetPositionMode;
 import net.runelite.api.widgets.WidgetType;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
@@ -50,6 +51,8 @@ public class ShopRearrangerPlugin extends Plugin
 {
 	static final String CONFIG_GROUP = "shoprearranger";
 	private static final String LAYOUT_KEY_PREFIX = "layout.";
+	/** Where the close button sits, {@code "x,y"} from its parent's top-left. Every shop shares it. */
+	private static final String CLOSE_BUTTON_KEY = "closeButton";
 
 	private static final int PADLOCK_X = 8;
 	private static final int PADLOCK_Y = 5;
@@ -121,6 +124,57 @@ public class ShopRearrangerPlugin extends Plugin
 	private volatile Point dragPoint;
 	private volatile boolean dragging;
 
+	/** The shop's close button, found by its "Close" op. */
+	private Widget closeButton;
+	/** How the game placed the close button, put back on reset. */
+	private CloseButtonState closeVanilla;
+	/** How we last placed it, or null while it's where the game put it. */
+	private CloseButtonState closePlaced;
+	/** The saved spot, or null for the game's own. */
+	private Point closeSaved;
+	/** The close button's canvas area while unlocked, for the mouse listener. */
+	private volatile Rectangle closeBounds;
+	private volatile Point closePressPoint;
+	private volatile Point closeGrabOffset;
+	private volatile Point closeDragPoint;
+	private volatile boolean closeDragging;
+
+	private static final class CloseButtonState
+	{
+		final int x;
+		final int y;
+		final int xMode;
+		final int yMode;
+
+		CloseButtonState(int x, int y, int xMode, int yMode)
+		{
+			this.x = x;
+			this.y = y;
+			this.xMode = xMode;
+			this.yMode = yMode;
+		}
+
+		static CloseButtonState of(Widget w)
+		{
+			return new CloseButtonState(w.getOriginalX(), w.getOriginalY(), w.getXPositionMode(), w.getYPositionMode());
+		}
+
+		boolean matches(Widget w)
+		{
+			return w.getOriginalX() == x && w.getOriginalY() == y
+				&& w.getXPositionMode() == xMode && w.getYPositionMode() == yMode;
+		}
+
+		void apply(Widget w)
+		{
+			w.setOriginalX(x);
+			w.setOriginalY(y);
+			w.setXPositionMode(xMode);
+			w.setYPositionMode(yMode);
+			w.revalidate();
+		}
+	}
+
 	private static final class Cell
 	{
 		final int slot;
@@ -149,6 +203,15 @@ public class ShopRearrangerPlugin extends Plugin
 			{
 				return e;
 			}
+			Rectangle close = closeBounds;
+			if (close != null && close.contains(e.getPoint()))
+			{
+				closePressPoint = e.getPoint();
+				closeGrabOffset = new Point(e.getX() - close.x, e.getY() - close.y);
+				closeDragPoint = e.getPoint();
+				closeDragging = false;
+				return e;
+			}
 			Cell cell = cellAt(e.getPoint());
 			if (cell == null || cell.itemId <= 0)
 			{
@@ -165,6 +228,16 @@ public class ShopRearrangerPlugin extends Plugin
 		@Override
 		public MouseEvent mouseDragged(MouseEvent e)
 		{
+			Point closeStart = closePressPoint;
+			if (closeStart != null)
+			{
+				if (!closeDragging && closeStart.distance(e.getPoint()) > DRAG_THRESHOLD)
+				{
+					closeDragging = true;
+				}
+				closeDragPoint = e.getPoint();
+				return e;
+			}
 			if (pressedItemId == -1)
 			{
 				return e;
@@ -181,6 +254,17 @@ public class ShopRearrangerPlugin extends Plugin
 		@Override
 		public MouseEvent mouseReleased(MouseEvent e)
 		{
+			if (closePressPoint != null)
+			{
+				if (closeDragging)
+				{
+					Point mouse = e.getPoint();
+					Point offset = closeGrabOffset;
+					clientThread.invokeLater(() -> dropCloseButton(mouse, offset));
+				}
+				clearDrag();
+				return e;
+			}
 			if (pressedItemId == -1)
 			{
 				return e;
@@ -221,6 +305,10 @@ public class ShopRearrangerPlugin extends Plugin
 		grabOffset = null;
 		dragPoint = null;
 		dragging = false;
+		closePressPoint = null;
+		closeGrabOffset = null;
+		closeDragPoint = null;
+		closeDragging = false;
 	}
 
 	@Provides
@@ -244,6 +332,7 @@ public class ShopRearrangerPlugin extends Plugin
 		clientThread.invokeLater(() ->
 		{
 			restoreVanilla();
+			restoreCloseButton();
 			ownWidgets.forEach(w -> w.setHidden(true));
 			reset();
 		});
@@ -269,6 +358,11 @@ public class ShopRearrangerPlugin extends Plugin
 		dimmedSource = null;
 		cells = List.of();
 		gridBounds = null;
+		closeButton = null;
+		closeVanilla = null;
+		closePlaced = null;
+		closeSaved = null;
+		closeBounds = null;
 	}
 
 	@Subscribe
@@ -298,6 +392,13 @@ public class ShopRearrangerPlugin extends Plugin
 		{
 			e.consume();
 		}
+		// Same for the close button, which can be dragged too while unlocked
+		Widget close = closeButton;
+		if (unlocked && close != null && e.getMenuEntry().getParam1() == close.getId()
+			&& (close.getIndex() == -1 || e.getMenuEntry().getParam0() == close.getIndex()))
+		{
+			e.consume();
+		}
 	}
 
 	@Subscribe
@@ -319,7 +420,9 @@ public class ShopRearrangerPlugin extends Plugin
 				return;
 			}
 			layout = ShopLayout.decode(configManager.getConfiguration(CONFIG_GROUP, LAYOUT_KEY_PREFIX + shopKey));
+			closeSaved = decodePoint(configManager.getConfiguration(CONFIG_GROUP, CLOSE_BUTTON_KEY));
 		}
+		updateCloseButton();
 		if (!dumped)
 		{
 			dumped = true;
@@ -366,6 +469,16 @@ public class ShopRearrangerPlugin extends Plugin
 		Widget[] children = items.getDynamicChildren();
 		log.debug("Shop '{}': grid {}x{} scroll {} children {}", shopKey, items.getWidth(), items.getHeight(),
 			items.getScrollHeight(), children == null ? 0 : children.length);
+		Widget close = closeButton;
+		if (close != null)
+		{
+			Widget parent = close.getParent();
+			log.debug("Close button {}[{}] sprite {} at {},{} modes {},{} size {}x{} in parent {} {}x{}",
+				close.getId(), close.getIndex(), close.getSpriteId(), close.getOriginalX(), close.getOriginalY(),
+				close.getXPositionMode(), close.getYPositionMode(), close.getWidth(), close.getHeight(),
+				parent == null ? -1 : parent.getId(), parent == null ? 0 : parent.getWidth(),
+				parent == null ? 0 : parent.getHeight());
+		}
 		if (children == null)
 		{
 			return;
@@ -376,6 +489,153 @@ public class ShopRearrangerPlugin extends Plugin
 				c.getItemId(), c.getItemQuantity(), c.getOriginalX(), c.getOriginalY(), c.getOriginalWidth(),
 				c.getOriginalHeight(), c.isHidden());
 		}
+	}
+
+	/**
+	 * Keeps the close button where it was saved, or under the mouse while it's being dragged. The button keeps its
+	 * own ops and listeners; only its position changes, inside its own parent.
+	 */
+	private void updateCloseButton()
+	{
+		Widget universe = client.getWidget(InterfaceID.Shopmain.UNIVERSE);
+		Widget button = universe == null ? null : findCloseButton(universe);
+		if (button != closeButton)
+		{
+			closeButton = button;
+			closePlaced = null;
+		}
+		if (button == null || button.getParent() == null)
+		{
+			closeBounds = null;
+			return;
+		}
+		if (closePlaced == null || !closePlaced.matches(button))
+		{
+			// Not how we left it, so this is the game's own placement
+			closeVanilla = CloseButtonState.of(button);
+			closePlaced = null;
+		}
+
+		Point target = closeSaved;
+		Point mouse = closeDragPoint;
+		Point offset = closeGrabOffset;
+		if (closeDragging && mouse != null && offset != null)
+		{
+			target = closePositionFor(button, mouse, offset);
+		}
+
+		if (target != null)
+		{
+			Widget parent = button.getParent();
+			int x = clamp(target.x, 0, parent.getWidth() - button.getWidth());
+			int y = clamp(target.y, 0, parent.getHeight() - button.getHeight());
+			CloseButtonState next = new CloseButtonState(x, y,
+				WidgetPositionMode.ABSOLUTE_LEFT, WidgetPositionMode.ABSOLUTE_TOP);
+			if (!next.matches(button))
+			{
+				next.apply(button);
+			}
+			closePlaced = next;
+		}
+		else
+		{
+			restoreCloseButton();
+		}
+		closeBounds = unlocked ? button.getBounds() : null;
+	}
+
+	/** The close button's spot in its parent for a mouse position, keeping the grab point under the mouse. */
+	private static Point closePositionFor(Widget button, Point mouse, Point offset)
+	{
+		net.runelite.api.Point origin = button.getParent().getCanvasLocation();
+		return new Point(mouse.x - offset.x - origin.getX(), mouse.y - offset.y - origin.getY());
+	}
+
+	private void dropCloseButton(Point mouse, Point offset)
+	{
+		Widget button = closeButton;
+		if (button == null || button.getParent() == null || offset == null)
+		{
+			return;
+		}
+		Widget parent = button.getParent();
+		Point p = closePositionFor(button, mouse, offset);
+		closeSaved = new Point(clamp(p.x, 0, parent.getWidth() - button.getWidth()),
+			clamp(p.y, 0, parent.getHeight() - button.getHeight()));
+		configManager.setConfiguration(CONFIG_GROUP, CLOSE_BUTTON_KEY, closeSaved.x + "," + closeSaved.y);
+	}
+
+	private void restoreCloseButton()
+	{
+		if (closeButton != null && closePlaced != null && closeVanilla != null)
+		{
+			closeVanilla.apply(closeButton);
+		}
+		closePlaced = null;
+	}
+
+	/** The shop's own close button: the widget in the shop window with a "Close" op, leaving out the stock grid. */
+	private Widget findCloseButton(Widget parent)
+	{
+		for (Widget[] group : new Widget[][]{
+			parent.getStaticChildren(), parent.getDynamicChildren(), parent.getNestedChildren()})
+		{
+			if (group == null)
+			{
+				continue;
+			}
+			for (Widget child : group)
+			{
+				if (child == null || child.isHidden() || ownWidgets.contains(child)
+					|| child.getId() == InterfaceID.Shopmain.ITEMS)
+				{
+					continue;
+				}
+				String[] actions = child.getActions();
+				if (actions != null)
+				{
+					for (String action : actions)
+					{
+						if ("Close".equalsIgnoreCase(action))
+						{
+							return child;
+						}
+					}
+				}
+				Widget found = findCloseButton(child);
+				if (found != null)
+				{
+					return found;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static Point decodePoint(String value)
+	{
+		if (value == null)
+		{
+			return null;
+		}
+		String[] parts = value.split(",");
+		if (parts.length != 2)
+		{
+			return null;
+		}
+		try
+		{
+			return new Point(Integer.parseInt(parts[0].trim()), Integer.parseInt(parts[1].trim()));
+		}
+		catch (NumberFormatException ignored)
+		{
+			return null;
+		}
+	}
+
+	private static int clamp(int value, int min, int max)
+	{
+		return Math.max(min, Math.min(value, Math.max(min, max)));
 	}
 
 	/** The game rebuilds parts of the shop now and then, which deletes anything we added there. */
@@ -437,6 +697,7 @@ public class ShopRearrangerPlugin extends Plugin
 		padlock.setOpacity(unlocked || padlockHovered ? 0 : PADLOCK_IDLE_OPACITY);
 		padlock.setAction(0, unlocked ? "Lock layout" : "Unlock layout");
 		padlock.setAction(1, layout.isEmpty() ? null : "Reset layout");
+		padlock.setAction(2, closeSaved == null ? null : "Reset close button");
 	}
 
 	private void onPadlockOp(int op)
@@ -451,6 +712,12 @@ public class ShopRearrangerPlugin extends Plugin
 			layout = new LinkedHashMap<>();
 			clearDrag();
 			configManager.unsetConfiguration(CONFIG_GROUP, LAYOUT_KEY_PREFIX + shopKey);
+		}
+		else if (op == 3)
+		{
+			closeSaved = null;
+			clearDrag();
+			configManager.unsetConfiguration(CONFIG_GROUP, CLOSE_BUTTON_KEY);
 		}
 	}
 
