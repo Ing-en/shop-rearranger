@@ -24,14 +24,42 @@ jobs:
         with:
           distribution: temurin
           java-version: '11'
+          # Keeps downloaded files between runs, so Maven Central isn't asked for all of them each day
+          cache: gradle
 
+      # Look up the newest RuneLite release on every run, even with the cache
+      - name: Always check for a new RuneLite release
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/latest-runelite.gradle <<'EOF'
+          allprojects {
+              configurations.all {
+                  resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds'
+              }
+          }
+          EOF
+
+      # A download problem (such as "429 Too Many Requests") is tried again and never opens an issue
       - name: Build against the latest RuneLite release
+        id: build
         run: |
           chmod +x gradlew
-          ./gradlew build --refresh-dependencies --no-daemon --console=plain
+          for attempt in 1 2 3; do
+            if ./gradlew build --no-daemon --console=plain 2>&1 | tee build.log; then
+              exit 0
+            fi
+            if ! grep -qE 'status code (408|429|5[0-9][0-9])|Could not (GET|HEAD) |Connection reset|Read timed out|connect timed out' build.log; then
+              echo "broken=true" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "Download problem, trying again in $((attempt * 60)) seconds"
+            sleep $((attempt * 60))
+          done
+          echo "Only download problems, so no issue is opened"
+          exit 1
 
       - name: Open an issue if it no longer builds
-        if: failure() && github.event_name != 'push'
+        if: failure() && steps.build.outputs.broken == 'true' && github.event_name != 'push'
         uses: actions/github-script@v7
         with:
           script: |
